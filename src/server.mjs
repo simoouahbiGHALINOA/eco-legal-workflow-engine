@@ -1,15 +1,18 @@
 import { createServer } from "node:http";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { applyWorkflowAction, createWorkflow, workflowSnapshot } from "./domain.mjs";
 
 const port = Number(process.env.PORT ?? 4173);
 const dataDirectory = path.resolve(process.env.ECO_DATA_DIR ?? ".data");
 const dataFile = path.join(dataDirectory, "legal-workflow-engine.json");
+const maxBodyBytes = 1024 * 1024;
 
 export async function loadRecords() {
   await mkdir(dataDirectory, { recursive: true });
-  try { return JSON.parse(await readFile(dataFile, "utf8")); }
-  catch (error) {
+  try {
+    return JSON.parse(await readFile(dataFile, "utf8"));
+  } catch (error) {
     if (error.code === "ENOENT") return [];
     throw error;
   }
@@ -17,46 +20,72 @@ export async function loadRecords() {
 
 export async function saveRecords(records) {
   await mkdir(dataDirectory, { recursive: true });
-  await writeFile(dataFile + ".tmp", JSON.stringify(records, null, 2), "utf8");
-  await import("node:fs/promises").then(({ rename }) => rename(dataFile + ".tmp", dataFile));
+  const temporaryFile = `${dataFile}.tmp`;
+  await writeFile(temporaryFile, JSON.stringify(records, null, 2), "utf8");
+  await rename(temporaryFile, dataFile);
 }
 
 function send(response, status, body) {
-  response.writeHead(status, { "content-type": "application/json" });
+  response.writeHead(status, { "content-type": "application/json; charset=utf-8" });
   response.end(JSON.stringify(body));
 }
 
 async function readBody(request) {
-  let text = "";
-  for await (const chunk of request) text += chunk;
-  const value = JSON.parse(text);
-  if (typeof value.id !== "string" || !value.id.trim()) throw new Error("id is required");
-  if (typeof value.status !== "string" || !value.status.trim()) throw new Error("status is required");
-  return { id: value.id.trim(), status: value.status.trim(), createdAt: new Date().toISOString(), ...value };
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of request) {
+    size += chunk.length;
+    if (size > maxBodyBytes) throw new Error("request body is too large");
+    chunks.push(chunk);
+  }
+  try {
+    return JSON.parse(Buffer.concat(chunks).toString("utf8"));
+  } catch {
+    throw new Error("request body must be valid JSON");
+  }
 }
 
-export function createApp() {
+export function createApp({ store = { load: loadRecords, save: saveRecords }, clock = () => new Date().toISOString() } = {}) {
   return createServer(async (request, response) => {
     try {
-      if (request.method === "GET" && request.url === "/health") return send(response, 200, { status: "ok", service: "eco-legal-workflow-engine" });
-      if (request.url === "/matters") {
-        const records = await loadRecords();
-        if (request.method === "GET") return send(response, 200, { records });
-        if (request.method === "POST") {
-          const record = await readBody(request);
-          if (records.some((item) => item.id === record.id)) return send(response, 409, { error: "id already exists" });
-          records.push(record);
-          await saveRecords(records);
-          return send(response, 201, record);
+      const url = new URL(request.url, "http://localhost");
+      if (request.method === "GET" && url.pathname === "/health") {
+        return send(response, 200, { status: "ok", service: "eco-legal-workflow-engine" });
+      }
+      if (url.pathname === "/workflows" && request.method === "GET") {
+        return send(response, 200, { records: (await store.load()).map(workflowSnapshot) });
+      }
+      if (url.pathname === "/workflows" && request.method === "POST") {
+        const workflow = createWorkflow(await readBody(request), clock());
+        const records = await store.load();
+        if (records.some((item) => item.id === workflow.id)) return send(response, 409, { error: "workflow id already exists" });
+        records.push(workflow);
+        await store.save(records);
+        return send(response, 201, workflowSnapshot(workflow));
+      }
+      const match = url.pathname.match(/^\/workflows\/([^/]+)(?:\/actions)?$/);
+      if (match) {
+        const id = decodeURIComponent(match[1]);
+        const records = await store.load();
+        const index = records.findIndex((item) => item.id === id);
+        if (index < 0) return send(response, 404, { error: "workflow not found" });
+        if (request.method === "GET" && !url.pathname.endsWith("/actions")) {
+          return send(response, 200, workflowSnapshot(records[index]));
+        }
+        if (request.method === "POST" && url.pathname.endsWith("/actions")) {
+          const workflow = applyWorkflowAction(records[index], await readBody(request), clock());
+          records[index] = workflow;
+          await store.save(records);
+          return send(response, 200, workflowSnapshot(workflow));
         }
       }
-      send(response, 404, { error: "not found" });
+      return send(response, 404, { error: "not found" });
     } catch (error) {
-      send(response, 400, { error: error instanceof Error ? error.message : "invalid request" });
+      return send(response, 400, { error: error instanceof Error ? error.message : "invalid request" });
     }
   });
 }
 
-if (process.argv[1] && import.meta.url === `file://${process.argv[1].replace(/\\\\/g, "/")}`) {
-  createApp().listen(port, "127.0.0.1", () => console.log("eco-legal-workflow-engine listening on http://127.0.0.1:" + port));
+if (process.argv[1] && import.meta.url === new URL(`file:${path.resolve(process.argv[1])}`).href) {
+  createApp().listen(port, "127.0.0.1", () => console.log(`eco-legal-workflow-engine listening on http://127.0.0.1:${port}`));
 }
