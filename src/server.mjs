@@ -2,6 +2,7 @@ import { createServer } from "node:http";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { applyWorkflowAction, createWorkflow, workflowSnapshot } from "./domain.mjs";
+import { withPlatform } from "./platform.mjs";
 
 const port = Number(process.env.PORT ?? 4173);
 const dataDirectory = path.resolve(process.env.ECO_DATA_DIR ?? ".data");
@@ -46,7 +47,7 @@ async function readBody(request) {
 }
 
 export function createApp({ store = { load: loadRecords, save: saveRecords }, clock = () => new Date().toISOString() } = {}) {
-  return createServer(async (request, response) => {
+  const server = createServer(async (request, response) => {
     try {
       const url = new URL(request.url, "http://localhost");
       if (request.method === "GET" && url.pathname === "/health") {
@@ -84,6 +85,7 @@ export function createApp({ store = { load: loadRecords, save: saveRecords }, cl
       return send(response, 400, { error: error instanceof Error ? error.message : "invalid request" });
     }
   });
+  return withPlatform(server, "eco-legal-workflow-engine");
 }
 
 if (process.argv[1] && import.meta.url === new URL(`file:${path.resolve(process.argv[1])}`).href) {
